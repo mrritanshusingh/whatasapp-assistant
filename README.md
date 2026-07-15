@@ -1,4 +1,4 @@
-<![CDATA[<div align="center">
+<div align="center">
 
 # 🧠 WhatsApp AI Kernel
 
@@ -833,4 +833,3 @@ These decisions were explicitly made during the design phase and should not be r
 *This is not a chatbot. It's an operating system for your WhatsApp identity.*
 
 </div>
-]]>
