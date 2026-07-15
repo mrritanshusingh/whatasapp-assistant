@@ -1,0 +1,128 @@
+SPECIFICATION 01: Database Schema & Security Kernel
+
+1. Core Philosophy: The Zero-Trust Database
+
+The database layer relies on Row-Level Security (RLS) and Cell-Level Security (CLS) enforced via a "Shadow Schema" in SQLite, combined with a hardcoded Node.js Policy Map for fallbacks. The LLM never queries the database directly; it queries the SecurityDAC.js (Data Access Control) interceptor.
+
+All SQLite connections MUST be initialized with PRAGMA journal_mode=WAL; to prevent SQLITE_BUSY locks during concurrent async operations.
+
+2. The SQLite "Shadow Schema" Design (/data/kernel.sqlite)
+
+For every sensitive data column [x], there MUST be a corresponding [x]_sec column (The Shadow Column) to hold comma-separated Access Control List (ACL) tags. Every table MUST also have a row_sec column.
+
+Example Schema: calendar_events
+
+CREATE TABLE calendar_events (
+    id TEXT PRIMARY KEY,
+    
+    -- Data Columns
+    time TEXT,
+    title TEXT,
+    notes TEXT,
+    
+    -- Shadow Security Columns (Cell-Level)
+    time_sec TEXT DEFAULT NULL,   -- e.g., NULL (Defers to row/column)
+    title_sec TEXT DEFAULT NULL,  -- e.g., '@close_friends'
+    notes_sec TEXT DEFAULT NULL,  -- e.g., '+918888888888'
+    
+    -- Row-Level Security
+    row_sec TEXT DEFAULT NULL     -- e.g., '@doctor'
+);
+
+
+Essential System Tables
+
+The coding agent must also implement these core tables:
+
+system_logs: id, timestamp, level (INFO/CRITICAL), event_type, message, metadata_json.
+
+active_jobs: id, chat_id, plan_json, current_step, status ('in_progress', 'failed', 'completed'), created_at.
+
+contact_manager: phone_number PRIMARY KEY, name, assigned_cohorts (JSON array of tags like ["@kros_devs", "@close_friends"]).
+
+3. The Schema Registry (/config/SchemaRegistry.js)
+
+If both the Cell (_sec) and Row (row_sec) columns are NULL, the Engine falls back to this hardcoded registry. This defines the absolute base-level clearance for every column in every table.
+
+// /config/SchemaRegistry.js
+module.exports = {
+  "calendar_events": {
+    "time": "global",           // Tier 1: Anyone can see
+    "title": "internal",        // Tier 4: Fails safe, never shared unless overridden
+    "notes": "internal"         
+  },
+  "kros_repository": {
+    "module_name": "global",
+    "github_link": "@kros_devs", // Tier 3: Cohort specific
+    "api_keys": "internal"
+  }
+};
+
+
+4. The Skeleton Key (RequestContext)
+
+Before the SecurityDAC runs, ContextBuilder.js constructs the user's Skeleton Key. This object contains all the "Badges" the user currently holds.
+
+const RequestContext = {
+    sender_id: "+919999999999", // The individual's phone number
+    chat_type: "personal",      // 'personal' or 'group'
+    chat_id: "personal_+919999999999",
+    is_admin: false,            // True only for the owner
+    badges: [
+        "+919999999999",        // Badge 1: Their own ID
+        "group_mnnit_study",    // Badge 2: Groups they are a member of
+        "@close_friends"        // Badge 3: Custom cohorts from Contact Manager
+    ] 
+    // NOTE: 'global' is implicitly granted to everyone.
+};
+
+
+5. The 3-Tier Security Cascade Algorithm (/kernel/SecurityDAC.js)
+
+When an LLM tool requests data (e.g., SELECT * FROM calendar_events), the SecurityDAC intercepts the raw SQL row and builds a secure JSON object dynamically.
+
+The coding agent MUST implement this exact evaluation logic for EVERY requested column:
+
+function evaluateFieldAccess(columnName, rawRow, requestContext, tableName) {
+    const shadowCol = `${columnName}_sec`;
+    const userBadges = requestContext.badges;
+    
+    // Helper: Does Set Intersection > 0?
+    const hasAccess = (secString) => {
+        if (!secString) return false;
+        const requiredBadges = secString.split(',');
+        return requiredBadges.some(badge => userBadges.includes(badge.trim()));
+    };
+
+    // STEP 1: Cell-Level Check (Highest Priority)
+    if (rawRow[shadowCol] !== null) {
+        return hasAccess(rawRow[shadowCol]); // Decision is final
+    }
+
+    // STEP 2: Row-Level Check (Fallback 1)
+    if (rawRow['row_sec'] !== null) {
+        return hasAccess(rawRow['row_sec']); // Decision is final
+    }
+
+    // STEP 3: Column-Level Check (Database Default)
+    const columnDefault = SchemaRegistry[tableName][columnName];
+    if (columnDefault === "global") return true;
+    if (columnDefault === "internal") return requestContext.is_admin;
+    
+    // Evaluate against the registry's default cohort/badge requirement
+    return hasAccess(columnDefault);
+}
+
+
+5.1 The Output (Structural Reduction & Semantic Omission)
+
+If the field passes the evaluation, add key: value to the output JSON.
+
+If the field fails, DO NOT INCLUDE THE KEY. The Engine relies on Structural Reduction so the LLM has no placeholder text to hallucinate from.
+
+If an entire row is blocked (e.g., searching for a private note), the Engine MUST return a Semantic Omission: {"system_flag": "ACCESS_DENIED", "reason": "This document is restricted."} instead of an empty array, so the LLM can explain why it can't help.
+
+6. Write Operations (Plugin Responsibility)
+
+When a tool (Plugin) writes to the database, it calls the SecurityDAC.insert() API.
+The plugin is responsible for mapping the Context to the row. By default, any data generated/saved via a WhatsApp chat MUST set row_sec = requestContext.sender_id (for DMs) or row_sec = requestContext.chat_id (for Groups) to enforce strict Entity-Bound inheritance. Cell-level overrides (_sec) remain NULL by default and are reserved for manual Admin Dashboard updates.

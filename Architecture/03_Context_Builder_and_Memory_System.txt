@@ -1,0 +1,92 @@
+SPECIFICATION 03: Context Builder & Memory System
+
+1. Core Philosophy: The Operational Reality
+
+Before an LLM can reason or use tools, it needs to know who it is talking to, what permissions they have, and what was just said. The Context Builder constructs a strict, stateless RequestContext object for every batch of messages. It also handles the formatting of the SQLite history to exploit the LLM's recency bias.
+
+2. The Skeleton Key (/kernel/ContextBuilder.js)
+
+When a message batch passes the Edge Router (requires reasoning or a reply), the Engine builds the RequestContext. This is the universal "Skeleton Key" passed to the SecurityDAC and all Plugin Tools.
+
+2.1 Building the Badges
+
+The agent MUST query the contact_manager SQLite table to fetch the user's assigned cohorts, and combine them with the implicit structural IDs (phone number, group ID).
+
+// Example Output Structure of RequestContext
+const RequestContext = {
+    // 1. Structural Identifiers
+    chat_type: "group",                     // 'personal' or 'group'
+    chat_id: "group_mnnit_study",           // The WhatsApp Group ID or Personal Chat ID
+    sender_id: "+919999999999",             // The specific person who sent the trigger message
+    
+    // 2. Security Privileges
+    is_admin: false,                        // true ONLY if sender_id matches the MASTER_ADMIN_NUMBER in .env
+    
+    // 3. The Badge Array (Used by SecurityDAC for Set Intersection)
+    badges: [
+        "+919999999999",                    // Implicit: Their own phone number
+        "group_mnnit_study",                // Implicit: The current group context
+        "@kros_devs",                       // Queried: Fetched from contact_manager.assigned_cohorts
+        "global"                            // Implicit: Always granted to everyone
+    ]
+};
+
+
+Inheritance Rule: If chat_type === "personal", the agent MUST query SQLite to find all mutual groups shared between the Admin and the Sender, and append those group IDs to the badges array. This allows DMs to inherit group-level read permissions.
+
+3. Prompt Formatting & Recency Bias
+
+LLMs suffer from the "Lost in the Middle" phenomenon. To prevent hallucinations, the conversation history MUST be formatted with strict physical boundaries and numbering.
+
+The agent MUST implement this exact string template in ContextBuilder.js:
+
+[SYSTEM INSTRUCTIONS]
+You are acting on behalf of Ritanshu. 
+Current State: {OBSERVER_OR_ACTIVE} 
+{DASHBOARD_GUIDELINES}
+
+[CONVERSATION HISTORY - LAST {N} MESSAGES]
+[Msg 1] (10:05 AM) +918888888888 (Rahul): Did anyone finish the OS kernel assignment?
+[Msg 2] (10:12 AM) +917777777777 (Aman): Not yet, stuck on the GDT implementation.
+[Msg 3] (10:15 AM) Ritanshu [You]: I pushed a fix for the GDT to the repo yesterday.
+[Msg 4] (10:30 AM) +918888888888 (Rahul): Ah nice, I'll check it out.
+[Msg 5] (11:45 AM) +917777777777 (Aman): Hey guys, what time is the lab tomorrow?
+
+[--- TARGET ACTION MESSAGE ---]
+[Msg 6] (11:47 AM) +918888888888 (Rahul): @Ritanshu, are you going to the lab tomorrow? Can your bot check your schedule?
+
+
+3.1 Template Rules
+
+The Anchor ([Msg X]): Every message must be numbered chronologically so the LLM can reference it specifically in its <think> blocks.
+
+The Owner Tag ([You]): Any historical message sent by the Admin (or the AI acting as the Admin) MUST be tagged with [You] to prevent identity confusion.
+
+The Isolation Line ([--- TARGET ACTION MESSAGE ---]): The final message (or the batched Tumbling Window payload) MUST be physically separated at the bottom. This forces the LLM's attention mechanism to treat it as the immediate execution trigger.
+
+4. Long-Term Memory (FTS5 SQLite)
+
+The system explicitly avoids external Vector Databases (no ChromaDB, no Pinecone). Long-term memory is handled entirely by SQLite's native FTS5 (Full-Text Search) extension.
+
+4.1 Implementation Constraint
+
+When creating the system_logs or user_notes tables, the agent MUST create an accompanying FTS5 virtual table to index the text content.
+
+-- The physical storage
+CREATE TABLE user_notes (
+    id TEXT PRIMARY KEY,
+    topic TEXT,
+    content TEXT,
+    row_sec TEXT
+);
+
+-- The FTS5 Index for rapid LLM recall
+CREATE VIRTUAL TABLE user_notes_fts USING fts5(
+    topic, 
+    content, 
+    content='user_notes', 
+    content_rowid='rowid'
+);
+
+
+When the LLM uses the search_memo tool, the tool queries user_notes_fts using MATCH syntax, allowing instant keyword retrieval of conversations or notes from months ago, perfectly contained within the local SQLite file.

@@ -1,0 +1,97 @@
+SPECIFICATION 07: WhatsApp I/O & Daemons
+
+1. Core Philosophy: The Physical Interface
+
+The Central Engine cannot rely on official WhatsApp Business APIs, as they are restrictive and costly. The system uses a Puppeteer-based wrapper (e.g., whatsapp-web.js) to interface with WhatsApp Web.
+
+Because this is an unofficial wrapper, the I/O layer MUST implement strict "Human Jitter" to prevent automated ban-hammers, and a Session Monitor to handle inevitable WebSocket drops.
+
+2. The WhatsApp Controller (/io/WhatsAppDaemon.js)
+
+This is the primary singleton that boots up Puppeteer, manages the authentication state, and listens for incoming messages.
+
+2.1 Initialization & Auth
+
+The agent MUST configure the client to use LocalAuth so the session is saved to disk and does not require scanning a QR code on every reboot.
+
+// Example Configuration Constraint
+const client = new Client({
+    authStrategy: new LocalAuth({ dataPath: './data/whatsapp_auth' }),
+    puppeteer: {
+        headless: true,
+        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    }
+});
+
+
+2.2 Ingestion Routing
+
+When client.on('message', async msg => {...}) fires, the Daemon MUST perform three immediate tasks before handing it to the Engine:
+
+Ignore messages from explicitly blocked numbers.
+
+Ignore Status/Story updates (msg.isStatus === true).
+
+Pass the message to the MediaPipeline (if applicable), then forward the sanitized payload to TumblingWindow.js.
+
+3. The Media Pipeline (/io/MediaPipeline.js)
+
+To prevent Node.js from crashing due to RAM bloat (V8 Engine memory limits), encrypted media buffers MUST NOT be held in memory or passed to the LLM directly as Base64.
+
+3.1 Interception Protocol
+
+When a message arrives with msg.hasMedia === true:
+
+The Pipeline calls await msg.downloadMedia().
+
+It evaluates the mimetype to determine the extension (e.g., .jpg, .ogg, .pdf).
+
+It generates a unique filename: Date.now()_senderID.ext.
+
+It streams the data directly to /data/media/groups/ or /data/media/personal/.
+
+It replaces the media object in the msg payload with the absolute local file path: {"media_path": "/data/media/personal/17000000_919999.jpg", "type": "image"}.
+
+Rule: The LLM Vision/Audio tools will only ever receive this local file path, allowing them to read the file safely when needed.
+
+4. Stealth & Human Jitter (Dispatch)
+
+When the Central Engine generates a final reply string, it sends it back to WhatsAppDaemon.js for dispatch. The Daemon MUST NOT send the message instantly.
+
+The coding agent MUST implement this stealth sequence:
+
+async function stealthReply(chatId, textReply) {
+    const chat = await client.getChatById(chatId);
+    
+    // 1. Send "Read" receipt
+    await chat.sendSeen();
+    
+    // 2. Simulate reading time (e.g., 500ms per line of text the user sent)
+    await delay(Math.random() * 1000 + 500);
+    
+    // 3. Trigger "Typing..." indicator
+    await chat.sendStateTyping();
+    
+    // 4. Simulate typing speed (e.g., 50ms per character of the generated reply)
+    const typingDuration = Math.min(textReply.length * 50, 8000); // Cap at 8s
+    await delay(typingDuration);
+    
+    // 5. Dispatch
+    await chat.sendMessage(textReply);
+    await chat.clearState();
+}
+
+
+5. The Session Monitor Daemon
+
+WhatsApp Web drops connections if the host phone loses internet or if the session token expires. If this happens silently, the LLM will generate replies that are never sent.
+
+The agent MUST implement a background monitor attached to the Puppeteer client:
+
+Listen for Disconnects: client.on('disconnected', (reason) => {...})
+
+Pause the Pipeline: If disconnected, immediately freeze TumblingWindow.js. Queue any incoming API requests from the Admin Dashboard.
+
+Alert the Admin: Send a WebSocket alert to the React Dashboard (or a system notification) stating: "CRITICAL: WhatsApp Session Disconnected. Awaiting QR Scan."
+
+Re-Init: Wipe the ./data/whatsapp_auth folder, restart the client, and emit the new QR code to the React Dashboard so the Admin can re-link the device.

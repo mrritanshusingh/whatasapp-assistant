@@ -1,0 +1,96 @@
+SPECIFICATION 05: Performance Governor & Failsafes
+
+1. Core Philosophy: Deterministic Bounds
+
+LLMs are prone to recursive hallucinations, especially when a tool returns an unexpected error. The Central Engine MUST NOT trust the LLM to govern its own loops. The PerformanceGov.js module wraps the execution tracks and enforces strict, hardcoded limits on API calls and retries.
+
+2. The Execution Governor (/kernel/PerformanceGov.js)
+
+When an execution track starts, the Governor attaches two telemetry counters to the current job state:
+
+valid_call_count: Increments when the LLM successfully receives data from a tool.
+
+syntax_error_count: Increments when the LLM hallucinated a tool, missed required arguments, or returned invalid JSON.
+
+2.1 Track A (Non-Reasoning) Bounds
+
+Because Track A uses a fast implicit loop, it is given slightly more leeway.
+
+Cognitive Limit: Maximum 6 valid tool calls.
+
+Action on Breach: The Engine forcibly injects a system prompt: [SYSTEM: MAXIMUM CONTEXT GATHERED. YOU MUST GENERATE A FINAL REPLY NOW.]
+
+Syntax Limit: Maximum 5 syntax errors/retries.
+
+Action on Breach: Triggers the Termination Protocol.
+
+2.2 Track B (Reasoning) Bounds
+
+Because Track B executes a strict DAG step-by-step, limits are enforced PER STEP.
+
+Cognitive Limit: Maximum 3 valid tool calls per step.
+
+Action on Breach: Forces the model to generate the final output for that specific step based on whatever data it currently has.
+
+Syntax Limit: Maximum 3 syntax errors/retries per step.
+
+Action on Breach: Triggers the Termination Protocol (Aborts the entire master plan).
+
+3. The Termination Protocol (The Kill Switch)
+
+If the syntax_error_count breaches the limit, the Governor physically cuts the connection to the LLM API to prevent further token burn and executes the fallback sequence:
+
+Audit Logging: Writes a CRITICAL entry to the system_logs SQLite table.
+
+Payload: Includes the chat ID, the prompt history, and the LLM's final failing JSON output for later debugging via the Admin Dashboard.
+
+Context-Aware Dispatch: Evaluates RequestContext.chat_type.
+
+Group (chat_type === 'group'): Executes a Silent Abort. The job is dropped. The group receives no message (preventing spam).
+
+Personal DM (chat_type === 'personal'): Dispatches a standard hardcoded fallback reply to WhatsAppDaemon: "I ran into a technical snag while trying to process that. I've logged the error for Ritanshu to look at later."
+
+4. The Context Extractor Stub (/plugins/ContextExtractor.js)
+
+To prevent a tool (like reading a massive PDF) from overflowing the LLM's context window and crashing the API, the agent MUST implement a payload truncator.
+
+This acts as a V1.0 stub, reserving the architectural space for future RAG/Smart Summarization logic.
+
+// Threshold: ~60,000 characters (Safe limit for Flash-Lite context)
+const MAX_PAYLOAD_SIZE = 60000; 
+
+function extractContext(toolOutput, originalQuery) {
+    // 1. Check if output is safe
+    if (typeof toolOutput === 'string' && toolOutput.length <= MAX_PAYLOAD_SIZE) {
+        return toolOutput; 
+    }
+    
+    if (typeof toolOutput === 'object' && JSON.stringify(toolOutput).length <= MAX_PAYLOAD_SIZE) {
+        return toolOutput;
+    }
+
+    console.log("[WARNING] Payload exceeds threshold. Hard-slicing to prevent API crash.");
+    
+    // V1.0 Stub: Hard-slice to strictly prevent crash
+    const stringified = typeof toolOutput === 'string' ? toolOutput : JSON.stringify(toolOutput);
+    return stringified.substring(0, MAX_PAYLOAD_SIZE) + "\n\n...[SYSTEM WARNING: DATA TRUNCATED DUE TO SIZE LIMITS]...";
+}
+
+
+5. Crash Recovery: Durable Execution (/data/kernel.sqlite)
+
+If the Node.js server reboots, loses power, or crashes due to an unhandled OS exception, any in-RAM execution is lost. The system relies on the active_jobs SQLite table to implement durable execution.
+
+5.1 The Write-Ahead Commit
+
+In TrackB_Planner.js, before the Engine executes Step $N+1$, it MUST commit the output of Step $N$ and update the current_step in the active_jobs table.
+
+5.2 The Boot Sequence Sweep
+
+When index.js (the main bootloader) starts, BEFORE it attaches to WhatsApp, it MUST run the following sweep:
+
+Query: SELECT * FROM active_jobs WHERE status = 'in_progress'
+
+Notification: If jobs exist, the Engine immediately uses the WhatsAppDaemon to message the chat_id associated with the job: "Hold on, my system just rebooted. Picking up where I left off..."
+
+Resumption: The Engine loads the plan_json, grabs the outputs of the already completed steps from the database row, and routes the job back to TrackB_Planner.js starting exactly at current_step.

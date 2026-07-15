@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+
+# Environment variables (API keys, admin number)
+.env
+
+# Local data persistence
+data/kernel.sqlite
+data/kernel.sqlite-wal
+data/kernel.sqlite-shm
+data/whatsapp_auth/
+data/media/
+
+# WhatsApp Web.js cache
+.wwebjs_cache/
+src/.wwebjs_cache/
+
+# Logs
+logs/
+*.log
+src/*.log
+
+# Design chat transcripts
+ChatWithGemini.txt
+
+# Test files
+test_*.js
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

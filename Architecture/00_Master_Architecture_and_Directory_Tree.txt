@@ -1,0 +1,103 @@
+SPECIFICATION 00: Master Architecture & Directory Tree
+
+1. System Philosophy: The Edge-AI Microkernel
+
+This system is a highly modular, fault-tolerant AI Proxy Gateway for WhatsApp. It operates on a Microkernel Architecture.
+
+The Kernel (Central Engine): Handles routing, strict 3-Tier Data Access Control (DAC), API rate limits, and WhatsApp I/O.
+
+The Modules (Plugins): Tools (e.g., Schedule, Notes) are loadable plugins that declare their database needs but rely entirely on the Kernel for security enforcement.
+
+The Firewall (Edge Triage): A local 4B parameter SLM acts as an edge router to filter spam and classify cognitive load, aggressively protecting cloud API quotas.
+
+2. Global Tech Stack Mandate
+
+The coding agent MUST adhere to the following stack:
+
+Runtime: Node.js (v18+)
+
+Database: better-sqlite3 (Must be configured strictly in WAL mode for concurrent read/writes).
+
+WhatsApp I/O: whatsapp-web.js (Puppeteer-based) with stealth plugins.
+
+Local Edge AI: ollama REST API (Running Llama 3.2 3B or Qwen 2.5 3B local quantized models).
+
+Cloud AI Providers: @google/generative-ai (Gemini Flash-Lite/Pro) and groq-sdk (Llama 3.3 70B).
+
+Memory/Search: SQLite native FTS5 (Full-Text Search) extension. No external Vector DBs.
+
+3. Node.js Directory Tree
+
+The project must be strictly scaffolded using this domain-driven directory structure:
+
+/whatsapp-ai-kernel
+├── package.json
+├── .env                        # API Keys, Admin Phone Numbers, Ollama URL
+├── /data                       # Local Persistence (Ignored in git)
+│   ├── kernel.sqlite           # The single source of truth database
+│   └── /media                  # Raw media buffers downloaded from WA
+│       ├── /groups
+│       └── /personal
+├── /config
+│   ├── SchemaRegistry.js       # Defines DB tables and Column-Level Security defaults
+│   ├── RouterPolicy.js         # System prompts and LLM persona definitions
+│   └── HardwareConfig.js       # Payload truncator limits, Tumbling Window timings
+├── /src
+│   ├── index.js                # Main bootloader, initializes DB WAL, starts Daemons
+│   ├── /io                     # Layer 1: Inputs/Outputs
+│   │   ├── WhatsAppDaemon.js   # Puppeteer wrapper, Session Monitor, typing indicators
+│   │   └── MediaPipeline.js    # Intercepts streams, writes to /data/media, returns paths
+│   ├── /ingestion              # Layer 2: The Edge Firewall
+│   │   ├── TumblingWindow.js   # 15s or 10-msg batcher
+│   │   ├── HeuristicGate.js    # 0-compute spam filter (emoji/word count rules)
+│   │   └── EdgeRouter.js       # Ollama REST caller (outputs is_spam, requires_reasoning)
+│   ├── /kernel                 # Layer 3 & 4: Core Engine & Security
+│   │   ├── ContextBuilder.js   # Assembles RequestContext (Badges, FTS5 History)
+│   │   ├── SecurityDAC.js      # The 3-Tier cascade interceptor (Cell -> Row -> Column)
+│   │   └── PerformanceGov.js   # Execution Governor (tracks retries, tool call limits)
+│   ├── /execution              # Layer 5: Orchestration
+│   │   ├── TrackA_ReAct.js     # Fast autonomous loop for Gemini Flash-Lite
+│   │   ├── TrackB_Planner.js   # Heavy DAG generator (Llama 70B / Gemini Pro)
+│   │   └── ToolDispatcher.js   # Routes LLM tool requests -> SecurityDAC -> Plugins
+│   └── /plugins                # Layer 7: Loadable Kernel Modules (Tools)
+│       ├── _PluginInterface.js # Base class ensuring plugins map Row-Level security on write
+│       ├── MemoSearch.js       # Standard FTS5 lookup tool
+│       ├── Calendar.js         # Schedule management tool
+│       └── ContextExtractor.js # Stub: truncates payloads > 60k chars
+└── /logs                       
+    └── system_crashes.log      # Output for the Termination Protocol
+
+
+4. The Chronological Message Lifecycle
+
+The coding agent must understand the synchronous/asynchronous flow of data through the system:
+
+Arrival: WhatsAppDaemon.js receives an encrypted message. If it contains media, MediaPipeline.js intercepts, saves the buffer to disk, and replaces the payload with a local file path.
+
+Buffering: Message enters TumblingWindow.js. It waits until either 15 seconds pass OR 10 unprocessed messages accumulate. HeuristicGate.js assigns weights (spam=0, signal=1) to prevent batch limits from triggering early.
+
+Edge Triage: The batched payload is sent to EdgeRouter.js (Ollama).
+
+If is_spam: true, process aborts silently.
+
+If requires_reasoning: false, payload routes to TrackA_ReAct.js.
+
+If requires_reasoning: true, payload routes to TrackB_Planner.js.
+
+Contextualization: ContextBuilder.js formats the prompt. It appends the target action to the bottom, assigns numbered history tags, and queries SQLite for the user's specific access cohorts/badges (The Skeleton Key).
+
+Execution (The Loop):
+
+The LLM requests a tool (e.g., read database).
+
+ToolDispatcher.js intercepts.
+
+SecurityDAC.js runs the 3-Tier check against the user's Skeleton Key. It structurally reduces/masks the JSON response.
+
+ContextExtractor.js ensures the JSON is under the token limit.
+
+PerformanceGov.js increments the valid_call_count. If boundaries are breached (e.g., >6 calls or >3 syntax errors), it triggers the Termination Protocol.
+
+Persistence: If the LLM generates a multi-step plan, TrackB_Planner.js commits the state to an active_jobs SQLite table. If Node.js crashes, the bootloader reads this table to resume the exact step.
+
+Dispatch: The final generated text routes back to WhatsAppDaemon.js, which applies jitter and sends the reply.

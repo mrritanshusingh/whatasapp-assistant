@@ -1,0 +1,3 @@
+This Architecture is just a filtered version of chat that was created by AI and
+hence is full of errors, The actual architecture is in chat ChatWithGemini.txt
+file and has been discussed with Gemini Step by Step , See that for proper Architecture .

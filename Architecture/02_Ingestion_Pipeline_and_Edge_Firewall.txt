@@ -1,0 +1,94 @@
+SPECIFICATION 02: Ingestion Pipeline & Edge Firewall
+
+1. Core Philosophy: API Protection
+
+The ingestion pipeline prevents WhatsApp chat bursts (especially in groups) from instantly draining cloud API quotas or triggering rate limits. It achieves this by batching messages into logical blocks and using a local edge model to filter noise before any cloud request is made.
+
+2. The Tumbling Window Batcher (/ingestion/TumblingWindow.js)
+
+When WhatsAppDaemon.js emits a new_message event, the message does NOT immediately trigger an LLM response. Instead, it enters the Tumbling Window.
+
+The batcher operates on a Dual-Trigger Mechanism. The window flushes and sends the payload to the Edge Router when EITHER of these conditions is met:
+
+Time Limit: 15 seconds have passed since the first unprocessed message arrived. (Subsequent messages do NOT reset this timer).
+
+Message Limit: The accumulated signal_weight of the batch reaches 10.
+
+Implementation Note: The agent must track a last_processed_stamp in the database to ensure no message is evaluated twice.
+
+3. The Heuristic Gate (/ingestion/HeuristicGate.js)
+
+Before a message enters the Tumbling Window, it passes through a 0-millisecond, zero-compute JavaScript filter to assign its signal_weight.
+
+Rule 1 (Noise): If the message length is < 3 words, consists entirely of emojis, or exactly matches known filler words (e.g., "ok", "k", "hmm", "lol", "yes", "👍"), it is classified as noise.
+
+signal_weight = 0 (It is appended to the batch for context, but does not advance the 10-message trigger).
+
+Rule 2 (Signal): All other messages.
+
+signal_weight = 1 (Advances the 10-message trigger).
+
+4. The Local Edge Router (/ingestion/EdgeRouter.js)
+
+Once the Tumbling Window flushes, the batched text is sent to a local SLM (e.g., Llama 3.2 3B or Qwen 2.5 3B) via the local Ollama REST API (http://127.0.0.1:11434/api/generate).
+
+4.1 The Few-Shot Prompt Template
+
+To guarantee strict binary classification and JSON formatting from a 4B model, the agent MUST implement this exact Few-Shot Prompt architecture:
+
+[SYSTEM INSTRUCTIONS]
+You are a routing firewall. Analyze the provided chat messages.
+Your ONLY job is to output a strict JSON object with two boolean keys:
+1. "is_spam": true if the messages are purely conversational filler, noise, or irrelevant chatter requiring no AI action.
+2. "requires_reasoning": true if the user is asking the AI to perform a multi-step task, use tools (schedule, notes), do math, or plan. false if it is a simple query or basic proxy reply.
+
+[EXAMPLES]
+Input: "lol true", "what time is it?"
+Output: {"is_spam": false, "requires_reasoning": false}
+
+Input: "Read my project PDF, extract the dates, and add them to my calendar."
+Output: {"is_spam": false, "requires_reasoning": true}
+
+Input: "👍", "ok bro"
+Output: {"is_spam": true, "requires_reasoning": false}
+
+[TARGET CHAT BATCH]
+{BATCHED_MESSAGES_STRING}
+
+[OUTPUT FORMAT]
+JSON:
+
+
+4.2 The Ollama Configuration
+
+The Ollama API request must force JSON mode to prevent text wrapping:
+
+{
+  "model": "llama3.2",
+  "prompt": "<constructed_prompt_above>",
+  "stream": false,
+  "format": "json",
+  "options": {
+    "temperature": 0.0, 
+    "num_predict": 50
+  }
+}
+
+
+5. The Routing Logic Output
+
+When Ollama returns the JSON, the Edge Router parses it and dictates the flow:
+
+If is_spam: true:
+
+The Engine marks the batch as processed (last_processed_stamp updated).
+
+Execution terminates immediately. (Cost: 0 API tokens).
+
+If requires_reasoning: false:
+
+The batch routes to TrackA_ReAct.js (Fast Track - Gemini Flash-Lite).
+
+If requires_reasoning: true:
+
+The batch routes to TrackB_Planner.js (Heavy Track - Llama 70B / Gemini Pro).
